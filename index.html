@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://api.github.com">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' https://api.github.com">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black">
@@ -58,6 +58,7 @@ small{color:#999}
   <input id="token" type="password" placeholder="GitHub token" autocomplete="off">
   <input id="spw" type="password" placeholder="Your Notebook password" autocomplete="off">
   <button id="join">Connect</button>
+  <button id="share" hidden>Save password-only file (setup.json)</button>
   <button id="cancel">Cancel</button>
   <p id="cmsg" style="color:#f0a0a0"></p>
 </section>
@@ -87,7 +88,7 @@ small{color:#999}
 const $=id=>document.getElementById(id), KEY='notebook.v1';
 const enc=new TextEncoder(), dec=new TextDecoder();
 let key=null, salt=null, entries=[], current=null, timer=null, chain=Promise.resolve(), hiddenAt=0, downloads=null;
-let cfg=null, syncing=null, again=false, soon=null;
+let shared=null, cfg=null, syncing=null, again=false, soon=null;
 
 const b64=a=>{let s='';new Uint8Array(a).forEach(c=>s+=String.fromCharCode(c));return btoa(s)};
 const unb64=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
@@ -274,8 +275,14 @@ function lock(){
   $('text').textContent='';$('title').value='';$('entries').textContent='';
   setup();show('lock');
 }
-function setup(){
-  const first=!stored();
+async function setup(){
+  shared=null;
+  if(!stored()){
+    $('go').disabled=true;
+    try{const r=await fetch('setup.json',{cache:'no-store'});if(r.ok)shared=await r.json()}catch(e){}
+    $('go').disabled=false;
+  }
+  const first=!stored()&&!shared;
   $('pw2').hidden=!first;$('go').textContent=first?'Set password':'Unlock';
   $('hint').textContent=first?'Choose a password. If you forget it, your writing cannot be recovered.':'';
   $('pw').value=$('pw2').value='';$('msg').textContent='';
@@ -283,7 +290,7 @@ function setup(){
 async function go(){
   const pw=$('pw').value, data=stored(), msg=t=>$('msg').textContent=t;
   if(!window.crypto||!crypto.subtle)return msg('Open this from its https link.');
-  if(!data){
+  if(!data&&!shared){
     if(pw.length<8)return msg('Use at least 8 characters.');
     if(pw!==$('pw2').value)return msg('Those do not match.');
     try{localStorage.setItem(KEY+'.test','1');localStorage.removeItem(KEY+'.test')}catch(e){return msg('This browser is blocking storage.')}
@@ -291,9 +298,9 @@ async function go(){
   msg('...');
   try{
     await chain;
-    salt=data?unb64(data.salt):crypto.getRandomValues(new Uint8Array(16));
+    salt=data||shared?unb64((data||shared).salt):crypto.getRandomValues(new Uint8Array(16));
     const k=await derive(pw);
-    const saved=data?await unseal(data,k):{entries:[],cfg:null};
+    const saved=data?await unseal(data,k):{entries:[],cfg:shared?await unseal(shared,k):null};
     entries=saved.entries;cfg=saved.cfg;
     key=k;if(!data)await persist();
     $('pw').value=$('pw2').value='';msg('');renderList();sync();
@@ -313,9 +320,14 @@ $('go').onclick=go;
 $('new').onclick=()=>add('','');
 $('lockbtn').onclick=lock;
 $('back').onclick=()=>{save();current=null;renderList();sync()};
-$('syncbtn').onclick=()=>{$('cmsg').textContent='';if(cfg)$('repo').value=cfg.repo;show('connect')};
+$('syncbtn').onclick=()=>{$('cmsg').textContent='';if(cfg)$('repo').value=cfg.repo;$('share').hidden=!cfg;show('connect')};
 $('cancel').onclick=()=>{$('token').value=$('spw').value='';renderList()};
 $('join').onclick=join;
+$('share').onclick=async()=>{
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([JSON.stringify({salt:b64(salt),...await seal(cfg,key)})],{type:'application/json'}));
+  a.download='setup.json';document.body.append(a);a.click();a.remove();
+};
 $('file').onchange=async e=>{
   const f=e.target.files[0];e.target.value='';
   if(!f||!key)return;

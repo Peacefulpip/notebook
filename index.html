@@ -2,11 +2,13 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' https://api.github.com">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' https://api.github.com">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black">
 <title>Notebook</title>
+<link rel="apple-touch-icon" href="icon.png">
+<link rel="icon" href="icon.png">
 <style>
 :root{color-scheme:dark}
 *{box-sizing:border-box}
@@ -33,6 +35,13 @@ small{color:#999}
 #count{color:#999;font-size:14px;white-space:nowrap}
 .c{text-align:center}.r{text-align:right}.q{border-left:3px solid #777;padding-left:10px;color:#bbb}.i1{margin-left:2em}.i2{margin-left:4em}.i3{margin-left:6em}.i4{margin-left:8em}.i5{margin-left:10em}.i6{margin-left:12em}hr{border:0;border-top:1px solid #777;width:100%;margin:12px 0}
 #status{padding:0 12px;color:#999;font-size:14px;min-height:1.4em}
+#text{padding-bottom:40vh;min-height:0}
+/* while typing on a phone: just the writing and one row of buttons */
+#edit.typing{padding-bottom:0}
+#edit.typing>.bar,#edit.typing #title,#edit.typing #foot{display:none}
+#edit.typing #text{padding-bottom:90px}
+#edit.typing #tools{flex-wrap:nowrap;justify-content:flex-start;overflow-x:auto;padding:6px}
+#edit.typing #tools button{flex-shrink:0;padding:4px 10px}
 </style>
 </head>
 <body>
@@ -317,6 +326,24 @@ function act(a){
     }else{c.remove('c','r');if(a!=='left')c.add(a)}
     if(!b.className)b.removeAttribute('class');
   });
+}
+/* keep the line being written clear of the bottom */
+function follow(){
+  if(!$('edit').classList.contains('typing'))return;
+  const sel=getSelection(), box=$('text');
+  if(!sel.rangeCount||!box.contains(sel.anchorNode))return;
+  let r=sel.getRangeAt(0).getBoundingClientRect();
+  if(!r.height){const n=sel.anchorNode;r=(n.nodeType===3?n.parentNode:n.childNodes[sel.anchorOffset]||n).getBoundingClientRect()}
+  const low=r.bottom-(box.getBoundingClientRect().bottom-70);
+  if(low>0&&r.height<box.clientHeight)box.scrollTop+=low;
+}
+const soonFollow=()=>requestAnimationFrame(follow);
+if(matchMedia('(pointer: coarse)').matches){
+  $('text').addEventListener('focus',()=>{$('edit').classList.add('typing');setTimeout(follow,350)});
+  $('text').addEventListener('blur',()=>$('edit').classList.remove('typing'));
+  document.addEventListener('selectionchange',soonFollow);
+  $('text').addEventListener('input',soonFollow);
+  if(window.visualViewport){visualViewport.addEventListener('resize',soonFollow);visualViewport.addEventListener('scroll',()=>scrollTo(0,0))}
 }
 /* keep the bar above the phone keyboard */
 if(window.visualViewport)visualViewport.addEventListener('resize',()=>{$('edit').style.height=visualViewport.height+'px';scrollTo(0,0)});

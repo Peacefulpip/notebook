@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://api.github.com">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<title>Notebook</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#121212;color:#e4e4e4;font:17px/1.5 -apple-system,system-ui,sans-serif}
+[hidden]{display:none!important}
+section{display:flex;flex-direction:column;height:100%;height:100dvh;max-width:700px;margin:0 auto;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+button,.btn,input{font:inherit;color:inherit;background:#1f1f1f;border:1px solid #333;border-radius:8px;padding:8px 12px}
+button,.btn{cursor:pointer}
+.bar{display:flex;gap:6px;padding:10px;align-items:center;flex-wrap:wrap}
+.grow{flex:1}
+#lock{justify-content:center;gap:12px;padding:24px;text-align:center}
+#msg{color:#f0a0a0;min-height:1.5em;margin:0}
+small{color:#999}
+#entries{flex:1;overflow:auto}
+.entry{display:block;width:100%;text-align:left;border:0;border-bottom:1px solid #262626;border-radius:0;background:none;padding:14px 16px}
+.empty{color:#888;padding:16px}
+#title{margin:0 10px;background:none;border:0;border-bottom:1px solid #333;border-radius:0;font-size:21px}
+#text{flex:1;overflow:auto;padding:12px 16px;outline:none;white-space:pre-wrap;overflow-wrap:anywhere}
+#text h2{font-size:22px;margin:.4em 0}
+#tools button{min-width:42px}
+#status{padding:0 12px;color:#999;font-size:14px;min-height:1.4em}
+</style>
+</head>
+<body>
+<section id="lock">
+  <h1>Notebook</h1>
+  <small id="hint"></small>
+  <input id="pw" type="password" placeholder="Password" autocomplete="off">
+  <input id="pw2" type="password" placeholder="Type it again" autocomplete="off" hidden>
+  <button id="go">Unlock</button>
+  <p id="msg"></p>
+</section>
+
+<section id="list" hidden>
+  <div class="bar">
+    <button id="new">New</button>
+    <label class="btn">Import<input id="file" type="file" accept=".txt,.md,.html,text/plain,text/markdown,text/html" hidden></label>
+    <span class="grow"></span>
+    <button id="syncbtn">Sync</button>
+    <button id="lockbtn">Lock</button>
+  </div>
+  <div id="syncmsg" style="padding:0 16px;color:#999;font-size:14px"></div>
+  <div id="entries"></div>
+</section>
+
+<section id="connect" hidden style="gap:12px;padding:24px">
+  <h2>Sync with GitHub</h2>
+  <input id="repo" placeholder="yourname/notes-data" autocapitalize="off" autocorrect="off">
+  <input id="token" type="password" placeholder="GitHub token" autocomplete="off">
+  <input id="spw" type="password" placeholder="Your Notebook password" autocomplete="off">
+  <button id="join">Connect</button>
+  <button id="cancel">Cancel</button>
+  <p id="cmsg" style="color:#f0a0a0"></p>
+</section>
+
+<section id="edit" hidden>
+  <div class="bar">
+    <button id="back">Back</button>
+    <span class="grow"></span>
+    <button id="txt">Export .txt</button>
+    <button id="html">Export formatted</button>
+  </div>
+  <input id="title" placeholder="Title">
+  <div class="bar" id="tools">
+    <button data-c="bold"><b>B</b></button>
+    <button data-c="italic"><i>I</i></button>
+    <button data-c="underline"><u>U</u></button>
+    <button data-c="formatBlock">Heading</button>
+    <button data-c="insertUnorderedList">List</button>
+    <span class="grow"></span>
+    <button id="del">Delete</button>
+  </div>
+  <div id="text" contenteditable="true"></div>
+  <div id="status"></div>
+</section>
+
+<script>
+const $=id=>document.getElementById(id), KEY='notebook.v1';
+const enc=new TextEncoder(), dec=new TextDecoder();
+let key=null, salt=null, entries=[], current=null, timer=null, chain=Promise.resolve(), hiddenAt=0, downloads=null;
+let cfg=null, syncing=null, again=false, soon=null;
+
+const b64=a=>{let s='';new Uint8Array(a).forEach(c=>s+=String.fromCharCode(c));return btoa(s)};
+const unb64=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
+const stored=()=>{try{return JSON.parse(localStorage.getItem(KEY))}catch(e){return null}};
+async function derive(pw){
+  const base=await crypto.subtle.importKey('raw',enc.encode(pw),'PBKDF2',false,['deriveKey']);
+  return crypto.subtle.deriveKey({name:'PBKDF2',salt,iterations:300000,hash:'SHA-256'},base,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+}
+function persist(){
+  const k=key, data=enc.encode(JSON.stringify({entries,cfg})), s=b64(salt);
+  chain=chain.then(async()=>{
+    const iv=crypto.getRandomValues(new Uint8Array(12));
+    const ct=await crypto.subtle.encrypt({name:'AES-GCM',iv},k,data);
+    localStorage.setItem(KEY,JSON.stringify({salt:s,iv:b64(iv),ct:b64(ct)}));
+    $('status').textContent='Saved';
+  }).catch(()=>{$('status').textContent='Could not save. Export a copy now.'});
+  return chain;
+}
+
+/* sync: one scrambled file per note in a private GitHub repo */
+const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,8);
+async function seal(obj,k){
+  const iv=crypto.getRandomValues(new Uint8Array(12));
+  return {iv:b64(iv),ct:b64(await crypto.subtle.encrypt({name:'AES-GCM',iv},k,enc.encode(JSON.stringify(obj))))};
+}
+const unseal=async(d,k)=>JSON.parse(dec.decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:unb64(d.iv)},k,unb64(d.ct))));
+async function api(c,path,method='GET',body){
+  const r=await fetch('https://api.github.com/repos/'+c.repo+path,{method,cache:'no-store',
+    headers:{Authorization:'Bearer '+c.token,Accept:'application/vnd.github+json'},body:body&&JSON.stringify(body)});
+  if(r.status===404&&method==='GET')return null;
+  if(!r.ok){const e=new Error('github');e.status=r.status;throw e}
+  return r.json();
+}
+const read=async(c,p)=>{const f=await api(c,'/contents/'+p);return f&&{sha:f.sha,data:JSON.parse(atob(f.content.replace(/\n/g,'')))}};
+const write=(c,p,obj,sha)=>api(c,'/contents/'+p,'PUT',{message:'update',content:btoa(JSON.stringify(obj)),...(sha?{sha}:{})});
+
+function status(t){$('syncmsg').textContent=t;$('status').textContent=t}
+function sync(){
+  if(!cfg||!key)return Promise.resolve();
+  if(syncing){again=true;return syncing}
+  syncing=doSync(key,cfg).catch(e=>status(e.status===401?'GitHub token no longer works. Press Sync to replace it.':'Not synced yet. Saved on this device.'))
+    .finally(()=>{syncing=null;if(again){again=false;sync()}});
+  return syncing;
+}
+async function doSync(k,c){
+  status('Syncing...');
+  const list=await api(c,'/contents/notes')||[], remote=new Map(list.map(f=>[f.name.replace('.json',''),f.sha]));
+  if(key!==k)return;
+  for(const [id,sha] of remote){
+    let mine=entries.find(e=>e.id===id);
+    if(mine&&mine.sha===sha)continue;
+    if(mine&&mine.gone){entries=entries.filter(e=>e!==mine);mine=null} /* edited elsewhere after delete: keep it */
+    const got=await read(c,'notes/'+id+'.json');
+    if(!got||key!==k)continue;
+    const theirs={...await unseal(got.data,k),id,sha:got.sha,dirty:false};
+    mine=entries.find(e=>e.id===id);
+    if(!mine){entries.push(theirs);continue}
+    if(current===mine)save();
+    if(mine.dirty){mine.id=uid();mine.sha=null;mine.title=(mine.title||'Untitled')+' (copy)';entries.push(theirs);
+      if(current===mine)$('title').value=mine.title}
+    else{Object.assign(mine,theirs);if(current===mine){$('title').value=mine.title;$('text').innerHTML=safe(mine.html)}}
+  }
+  for(const e of [...entries]){
+    if(key!==k)return;
+    if(e.sha&&!remote.has(e.id)){
+      if(e.dirty&&!e.gone)e.sha=null;
+      else{if(current!==e)entries=entries.filter(x=>x!==e);continue}
+    }
+    if(e.gone){
+      if(e.sha)await api(c,'/contents/notes/'+e.id+'.json','DELETE',{message:'delete',sha:e.sha});
+      entries=entries.filter(x=>x!==e);
+    }else if(e.dirty||!e.sha){
+      const before=e.updated;
+      const res=await write(c,'notes/'+e.id+'.json',await seal({title:e.title,html:e.html,updated:e.updated},k),e.sha);
+      e.sha=res.content.sha;e.dirty=e.updated!==before;
+    }
+  }
+  if(key!==k)return;
+  await persist();status('Synced');
+  if(!$('list').hidden)renderList();
+}
+const later2=()=>{clearTimeout(soon);soon=setTimeout(sync,4000)};
+
+async function join(){
+  const msg=t=>$('cmsg').textContent=t;
+  const c={repo:$('repo').value.trim().replace(/^https:\/\/github\.com\//,'').replace(/\/$/,''),token:$('token').value.trim()};
+  const pw=$('spw').value;
+  if(!/^[\w.-]+\/[\w.-]+$/.test(c.repo)||!c.token)return msg('Fill in the repo as yourname/repo-name, and the token.');
+  if(pw.length<8)return msg('Use a password of at least 8 characters.');
+  msg('Connecting...');$('join').disabled=true;
+  const oldKey=key, oldSalt=salt;
+  try{
+    const info=await api(c,'');
+    if(!info)return msg('GitHub cannot find that repo with this token.');
+    if(!info.private)return msg('That repo is public. Make it private first.');
+    const meta=await read(c,'meta.json');
+    salt=meta?unb64(meta.data.salt):salt;
+    const k=await derive(pw);
+    if(meta){try{await unseal(meta.data,k)}catch(e){salt=oldSalt;return msg('Wrong password. Use the one from your first device.')}}
+    else await write(c,'meta.json',{salt:b64(salt),...await seal('ok',k)});
+    key=k;cfg=c;await persist();
+    $('token').value=$('spw').value='';msg('');renderList();sync();
+  }catch(e){
+    key=oldKey;salt=oldSalt;
+    msg(e.status===401?'That token was not accepted.':e.status===403?'The token needs Contents: Read and write.':'Could not reach GitHub. Try again.');
+  }finally{$('join').disabled=false}
+}
+
+/* only plain formatting tags survive; all attributes are dropped */
+const OK={B:'b',STRONG:'b',I:'i',EM:'i',U:'u',H1:'h2',H2:'h2',H3:'h2',UL:'ul',OL:'ul',LI:'li',DIV:'div',P:'div',BR:'br'};
+function clean(from,to){
+  from.childNodes.forEach(n=>{
+    if(n.nodeType===3) to.append(n.textContent);
+    else if(n.nodeType===1&&!['SCRIPT','STYLE','TITLE'].includes(n.tagName)){
+      if(OK[n.tagName]){const el=document.createElement(OK[n.tagName]);clean(n,el);to.append(el)}
+      else clean(n,to);
+    }
+  });
+  return to;
+}
+const safe=html=>clean(new DOMParser().parseFromString(html,'text/html').body,document.createElement('div')).innerHTML;
+const esc=s=>s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+
+/* .txt keeps formatting as simple marks */
+function fromText(t){
+  let out='', inList=false;
+  t.replace(/\r\n?/g,'\n').replace(/\n$/,'').split('\n').forEach(line=>{
+    const item=line.match(/^[-*] (.*)/), head=line.match(/^#{1,3} (.*)/);
+    let s=esc(item?item[1]:head?head[1]:line)
+      .replace(/\*\*(.+?)\*\*/g,'<b>$1</b>')
+      .replace(/__(.+?)__/g,'<u>$1</u>')
+      .replace(/\*(?!\s)(.+?)\*/g,'<i>$1</i>');
+    if(item){if(!inList){out+='<ul>';inList=true}out+='<li>'+s+'</li>';return}
+    if(inList){out+='</ul>';inList=false}
+    out+=head?'<h2>'+s+'</h2>':'<div>'+(s||'<br>')+'</div>';
+  });
+  return out+(inList?'</ul>':'');
+}
+function toText(root){
+  let out='';
+  const nl=()=>{if(out&&!out.endsWith('\n'))out+='\n'};
+  const walk=n=>{
+    if(n.nodeType===3){out+=n.textContent;return}
+    const t=n.tagName, mark={B:'**',I:'*',U:'__'}[t];
+    if(t==='BR'){out+='\n';return}
+    const block=['DIV','H2','LI','UL'].includes(t);
+    if(block)nl();
+    if(t==='H2')out+='# ';
+    if(t==='LI')out+='- ';
+    const start=out.length;
+    n.childNodes.forEach(walk);
+    if(mark&&out.length>start) out=out.slice(0,start)+mark+out.slice(start)+mark;
+    if(block&&!(t==='DIV'&&n.lastChild&&n.lastChild.tagName==='BR'))nl();
+  };
+  root.childNodes.forEach(walk);
+  return out;
+}
+
+function show(id){['lock','list','edit','connect'].forEach(s=>$(s).hidden=s!==id)}
+function renderList(){
+  const box=$('entries');box.textContent='';
+  if(!entries.some(e=>!e.gone)){const p=document.createElement('p');p.className='empty';p.textContent='Nothing yet. Press New or Import.';box.append(p)}
+  entries.filter(e=>!e.gone).sort((a,b)=>b.updated-a.updated).forEach(e=>{
+    const btn=document.createElement('button');btn.className='entry';
+    const small=document.createElement('small');small.textContent=new Date(e.updated).toLocaleDateString('en-GB');
+    btn.append(e.title||'Untitled',document.createElement('br'),small);
+    btn.onclick=()=>open(e);box.append(btn);
+  });
+  show('list');
+}
+function open(e){current=e;$('title').value=e.title;$('text').innerHTML=safe(e.html);$('status').textContent='';$('del').textContent='Delete';show('edit')}
+function add(title,html){const e={id:uid(),title,html,updated:Date.now(),sha:null,dirty:true};entries.push(e);persist();open(e);later2()}
+function save(){
+  clearTimeout(timer);timer=null;
+  if(!current||!key)return chain;
+  const title=$('title').value, html=safe($('text').innerHTML);
+  if(title!==current.title||html!==current.html){current.title=title;current.html=html;current.updated=Date.now();current.dirty=true;later2();return persist()}
+  return chain;
+}
+const later=()=>{clearTimeout(timer);$('status').textContent='';timer=setTimeout(save,500)};
+function lock(){
+  save();sync();clearTimeout(soon);key=null;cfg=null;entries=[];current=null;
+  $('syncmsg').textContent='';$('token').value=$('spw').value='';
+  $('text').textContent='';$('title').value='';$('entries').textContent='';
+  setup();show('lock');
+}
+function setup(){
+  const first=!stored();
+  $('pw2').hidden=!first;$('go').textContent=first?'Set password':'Unlock';
+  $('hint').textContent=first?'Choose a password. If you forget it, your writing cannot be recovered.':'';
+  $('pw').value=$('pw2').value='';$('msg').textContent='';
+}
+async function go(){
+  const pw=$('pw').value, data=stored(), msg=t=>$('msg').textContent=t;
+  if(!window.crypto||!crypto.subtle)return msg('Open this from its https link.');
+  if(!data){
+    if(pw.length<8)return msg('Use at least 8 characters.');
+    if(pw!==$('pw2').value)return msg('Those do not match.');
+    try{localStorage.setItem(KEY+'.test','1');localStorage.removeItem(KEY+'.test')}catch(e){return msg('This browser is blocking storage.')}
+  }
+  msg('...');
+  try{
+    await chain;
+    salt=data?unb64(data.salt):crypto.getRandomValues(new Uint8Array(16));
+    const k=await derive(pw);
+    const saved=data?await unseal(data,k):{entries:[],cfg:null};
+    entries=saved.entries;cfg=saved.cfg;
+    key=k;if(!data)await persist();
+    $('pw').value=$('pw2').value='';msg('');renderList();sync();
+  }catch(e){msg('Wrong password.')}
+}
+async function give(ext,content,type){
+  await save();
+  const name=((current.title||'Untitled').replace(/[^\p{L}\p{N} _-]/gu,'').trim()||'Untitled')+ext;
+  const blob=new Blob([content],{type});
+  try{
+    {const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),60000)}
+  }catch(e){$('status').textContent='Export did not finish.'}
+}
+
+$('go').onclick=go;
+['pw','pw2'].forEach(i=>$(i).onkeydown=e=>{if(e.key==='Enter')go()});
+$('new').onclick=()=>add('','');
+$('lockbtn').onclick=lock;
+$('back').onclick=()=>{save();current=null;renderList();sync()};
+$('syncbtn').onclick=()=>{$('cmsg').textContent='';if(cfg)$('repo').value=cfg.repo;show('connect')};
+$('cancel').onclick=()=>{$('token').value=$('spw').value='';renderList()};
+$('join').onclick=join;
+$('file').onchange=async e=>{
+  const f=e.target.files[0];e.target.value='';
+  if(!f||!key)return;
+  const raw=await f.text();
+  add(f.name.replace(/\.[^.]+$/,''),/\.html?$/i.test(f.name)?safe(raw):fromText(raw));
+};
+$('txt').onclick=()=>give('.txt',toText($('text')),'text/plain;charset=utf-8');
+$('html').onclick=()=>give('.html','<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body style="font-family:sans-serif;white-space:pre-wrap">'+safe($('text').innerHTML)+'</body></html>','text/html;charset=utf-8');
+document.execCommand('styleWithCSS',false,false);
+document.querySelectorAll('[data-c]').forEach(b=>{
+  b.onpointerdown=e=>e.preventDefault();
+  b.onclick=()=>{
+    $('text').focus();
+    const c=b.dataset.c;
+    if(c==='formatBlock')document.execCommand(c,false,document.queryCommandValue(c)==='h2'?'div':'h2');
+    else document.execCommand(c);
+    later();
+  };
+});
+$('del').onclick=()=>{
+  if($('del').textContent==='Delete'){$('del').textContent='Tap again to delete';return}
+  clearTimeout(timer);timer=null;if(cfg){current.gone=true;current.dirty=true}else entries=entries.filter(e=>e!==current);current=null;persist();renderList();sync();
+};
+$('title').oninput=later;$('text').oninput=later;
+$('text').onpaste=e=>{e.preventDefault();document.execCommand('insertText',false,e.clipboardData.getData('text/plain'))};
+/* save when leaving, lock after a minute away */
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden){hiddenAt=Date.now();save();sync()}
+  else if(key&&Date.now()-hiddenAt>60000)lock();
+  else sync();
+});
+setup();
+</script>
+</body>
+</html>
